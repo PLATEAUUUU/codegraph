@@ -26,6 +26,26 @@ import { CodeGraph } from '../src';
 const ENV = 'CODEGRAPH_MCP_TOOLS';
 const ALL_TOOLS = tools.map((t) => t.name).join(',');
 
+/** Requirement-graph tools that write to .codegraph-req/. */
+const WRITE_TOOLS = new Set([
+  'save_requirement',
+  'update_requirement',
+  'del_requirement',
+  'add_dict_terms',
+  'remove_dict_terms',
+]);
+
+/** Assert a tool advertises the annotations that match what it does. */
+function expectAnnotated(tool: ToolDefinition): void {
+  if (!WRITE_TOOLS.has(tool.name)) {
+    expectReadOnly(tool);
+    return;
+  }
+  expect(tool.annotations, `${tool.name} is missing annotations`).toBeDefined();
+  expect(tool.annotations!.readOnlyHint).toBe(false);
+  expect(tool.annotations!.destructiveHint).toBe(tool.name === 'del_requirement');
+}
+
 /** Assert a single tool advertises the full read-only contract from #1018. */
 function expectReadOnly(tool: ToolDefinition): void {
   expect(tool.annotations, `${tool.name} is missing annotations`).toBeDefined();
@@ -51,9 +71,9 @@ describe('Read-only annotations on the codegraph MCP tools (#1018)', () => {
     else process.env[ENV] = original;
   });
 
-  it('every tool in the master array is annotated read-only', () => {
+  it('every tool in the master array carries annotations matching what it does', () => {
     expect(tools.length).toBeGreaterThan(0);
-    for (const tool of tools) expectReadOnly(tool);
+    for (const tool of tools) expectAnnotated(tool);
     expectExploreAlwaysLoad(tools);
   });
 
@@ -62,7 +82,7 @@ describe('Read-only annotations on the codegraph MCP tools (#1018)', () => {
     process.env[ENV] = ALL_TOOLS;
     const got = getStaticTools();
     expect(got.map((t) => t.name).sort()).toEqual(tools.map((t) => t.name).sort());
-    for (const tool of got) expectReadOnly(tool);
+    for (const tool of got) expectAnnotated(tool);
     expectExploreAlwaysLoad(got);
   });
 
@@ -73,9 +93,11 @@ describe('Read-only annotations on the codegraph MCP tools (#1018)', () => {
     const got = new ToolHandler(null).getTools();
     expect(got.length).toBe(tools.length);
     for (const tool of got) {
-      expectReadOnly(tool);
+      expectAnnotated(tool);
       // Sanity: this IS the clone path (projectPath got marked required).
-      expect(tool.inputSchema.required ?? []).toContain('projectPath');
+      if (tool.inputSchema.properties.projectPath) {
+        expect(tool.inputSchema.required ?? []).toContain('projectPath');
+      }
     }
     expectExploreAlwaysLoad(got);
   });
@@ -106,7 +128,7 @@ describe('Live tool surface keeps annotations with a project open (#1018)', () =
     process.env[ENV] = ALL_TOOLS;
     const got = new ToolHandler(cg).getTools();
     expect(got.length).toBeGreaterThan(0);
-    for (const tool of got) expectReadOnly(tool);
+    for (const tool of got) expectAnnotated(tool);
 
     // explore's description is regenerated with a per-repo advisory-guidance
     // suffix via object spread; the annotation must survive that rewrite.

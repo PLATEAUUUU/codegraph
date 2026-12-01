@@ -10,6 +10,13 @@ import type { DiscoveredService } from '../requirement/discovery';
 import { openRequirementStore } from '../db/requirement-db';
 import { requirementDirExists } from '../directory';
 
+const READ_ONLY_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
 const rootProperty = {
   type: 'string',
   description: 'Directory holding the requirement graph (.codegraph-req/). Defaults to the server project root.',
@@ -41,7 +48,7 @@ export const requirementTools: ToolDefinition[] = [
       },
       required: ['text'],
     },
-    annotations: { readOnlyHint: true },
+    annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: 'get_requirement_changes',
@@ -55,7 +62,7 @@ export const requirementTools: ToolDefinition[] = [
       },
       required: ['requirements_id'],
     },
-    annotations: { readOnlyHint: true },
+    annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: 'get_location_history',
@@ -70,7 +77,7 @@ export const requirementTools: ToolDefinition[] = [
       },
       required: ['service', 'qualified_name'],
     },
-    annotations: { readOnlyHint: true },
+    annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: 'save_requirement',
@@ -166,7 +173,7 @@ export const requirementTools: ToolDefinition[] = [
       type: 'object',
       properties: { root: rootProperty },
     },
-    annotations: { readOnlyHint: true },
+    annotations: READ_ONLY_ANNOTATIONS,
   },
 ];
 
