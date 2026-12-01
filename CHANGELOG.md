@@ -10,6 +10,9 @@ versioned on its own from 1.0.0. For CodeGraph's release history, see its
 
 ## [Unreleased]
 
+
+## [1.0.0] - 2026-12-01
+
 ### Highlights
 
 - First release of codegraph-req: CodeGraph plus a requirement graph that records what each requirement changed, so an agent starting new work can find similar past requirements and see the code they touched.
@@ -36,4 +39,4 @@ versioned on its own from 1.0.0. For CodeGraph's release history, see its
 - `codegraph install` sets up agents to launch `codegraph-req`, and replaces an entry a previous CodeGraph install wrote.
 - Telemetry is disabled: nothing is collected or sent, `codegraph telemetry on` has no effect, and the installer no longer asks about it.
 - Built on CodeGraph 1.6.2 plus the upstream fixes made after it.
-
+[1.0.0]: https://github.com/PLATEAUUUU/codegraph/releases/tag/v1.0.0
