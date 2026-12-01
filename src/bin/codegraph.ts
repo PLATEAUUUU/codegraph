@@ -53,7 +53,7 @@ try {
 import { Command } from 'commander';
 import * as path from 'path';
 import * as fs from 'fs';
-import { getCodeGraphDir, isInitialized, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR } from '../directory';
+import { getCodeGraphDir, isInitialized, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR, REQUIREMENT_DIR, getRequirementDir, requirementDirExists } from '../directory';
 import { extractProseCandidates } from '../search/identifier-segments';
 import { detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
 import { createShimmerProgress } from '../ui/shimmer-progress';
@@ -65,7 +65,7 @@ import { installFatalHandlers } from './fatal-handler';
 import { relaunchWithWasmRuntimeFlagsIfNeeded } from '../extraction/wasm-runtime-flags';
 import { installCommandSupervision, watchParent } from './command-supervision';
 import { EXTRACTION_VERSION } from '../extraction/extraction-version';
-import { getTelemetry, TELEMETRY_DOCS, recordIndexEvent } from '../telemetry';
+import { getTelemetry, recordIndexEvent } from '../telemetry';
 // Value import, but dependency-free by design so `--help` text can name the
 // default port without dragging node:http into every other subcommand; the
 // server itself is loaded lazily inside the `ui` action. See ui-server/constants.
@@ -90,7 +90,7 @@ async function loadCodeGraph(): Promise<typeof import('../index')> {
     console.error(`${red}${getGlyphs().err}${reset} Failed to load CodeGraph modules.`);
     console.error(`\n  Node: ${process.version}  Platform: ${process.platform} ${process.arch}`);
     console.error(`\n  Error: ${msg}`);
-    console.error('\n  Try reinstalling with: npm install -g @colbymchenry/codegraph\n');
+    console.error('\n  Try reinstalling with: npm install -g @zcry/codegraph-req\n');
     process.exit(1);
   }
 }
@@ -863,6 +863,29 @@ program
       const { default: CodeGraph } = await loadCodeGraph();
       const cg = CodeGraph.openSync(projectPath);
       cg.uninitialize();
+
+      // Remove .codegraph-req/ only on an explicit "y"; --force and the default keep it.
+      if (requirementDirExists(projectPath)) {
+        let removeReq = false;
+        if (!options.force) {
+          const readline = await import('readline');
+          const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+          const answer = await new Promise<string>((resolve) => {
+            rl.question(
+              chalk.yellow(`${getGlyphs().warn} Requirement-graph data found in ${REQUIREMENT_DIR}/. Delete it too? (y/N) `),
+              resolve
+            );
+          });
+          rl.close();
+          removeReq = answer.toLowerCase() === 'y';
+        }
+        if (removeReq) {
+          fs.rmSync(getRequirementDir(projectPath), { recursive: true, force: true });
+          info(`Removed requirement-graph data (${REQUIREMENT_DIR}/)`);
+        } else {
+          info(`Kept requirement-graph data (${REQUIREMENT_DIR}/)`);
+        }
+      }
 
       // Clean up any git sync hooks we installed (no-op if none / not a repo).
       try {
@@ -2923,20 +2946,12 @@ program
   .action((action?: string) => {
     const t = getTelemetry();
 
-    if (action === 'on' || action === 'off') {
-      t.setEnabled(action === 'on', 'cli');
-      if (action === 'on') {
-        success('Telemetry enabled — anonymous usage stats only (no code, paths, or names).');
-      } else {
-        success('Telemetry disabled. Buffered, unsent data was deleted.');
-      }
-      const effective = t.getStatus();
-      if (effective.decidedBy === 'DO_NOT_TRACK' || effective.decidedBy === 'CODEGRAPH_TELEMETRY') {
-        warn(
-          `The ${effective.decidedBy} environment variable overrides this choice — ` +
-          `effective state right now: ${effective.enabled ? 'enabled' : 'disabled'}.`
-        );
-      }
+    if (action === 'on') {
+      warn('Telemetry is disabled in this build and cannot be enabled. Nothing is collected or sent.');
+      return;
+    }
+    if (action === 'off') {
+      success('Telemetry is disabled in this build. Nothing is collected or sent.');
       return;
     }
 
@@ -2946,16 +2961,9 @@ program
     }
 
     const s = t.getStatus();
-    const decidedBy: Record<typeof s.decidedBy, string> = {
-      DO_NOT_TRACK: 'DO_NOT_TRACK environment variable',
-      CODEGRAPH_TELEMETRY: 'CODEGRAPH_TELEMETRY environment variable',
-      config: 'your saved choice',
-      default: 'default',
-    };
-    console.log(`\nTelemetry: ${s.enabled ? chalk.green('enabled') : chalk.yellow('disabled')} ${chalk.dim(`(${decidedBy[s.decidedBy]})`)}`);
-    console.log(`Machine ID: ${s.machineId ?? chalk.dim('(random UUID, created on first use)')}`);
+    console.log(`\nTelemetry: ${chalk.yellow('disabled')} ${chalk.dim('(disabled in this build)')}`);
     console.log(`Config:     ${s.configPath}`);
-    console.log(chalk.dim(`\nExactly what is collected (and never collected): ${TELEMETRY_DOCS}\n`));
+    console.log(chalk.dim('\nThis build never collects or sends any usage data.\n'));
   });
 
 /**
@@ -3016,7 +3024,550 @@ program
     console.log(packageJson.version);
   });
 
+/**
+ * codegraph req <subcommand> — requirement-graph queries.
+ */
+const reqCommand = program.command('req').description('Query the requirement graph');
+
+reqCommand
+  .command('list')
+  .description('List stored requirements, newest first')
+  .option('--root <dir>', 'Root directory holding .codegraph-req/ (default: cwd)')
+  .option('-l, --limit <n>', 'Max rows to return', '50')
+  .option('-o, --offset <n>', 'Rows to skip', '0')
+  .option('-j, --json', 'Output as JSON')
+  .action(async (options: { root?: string; limit: string; offset: string; json?: boolean }) => {
+    const root = options.root ? path.resolve(options.root) : process.cwd();
+    if (!requirementDirExists(root)) {
+      error(`No requirement graph found under ${root} (expected ${REQUIREMENT_DIR}/)`);
+      process.exit(1);
+    }
+    const { openRequirementStore } = await import('../db/requirement-db');
+    const { store, close } = openRequirementStore(root);
+    try {
+      const rows = store.listRequirements(Number(options.limit), Number(options.offset));
+      if (options.json) {
+        console.log(JSON.stringify(rows, null, 2));
+        return;
+      }
+      if (rows.length === 0) {
+        info('No requirements stored yet.');
+        return;
+      }
+      for (const r of rows) {
+        console.log(`${chalk.bold(r.requirementsId ?? String(r.id))}  ${r.title ?? '(untitled)'}`);
+      }
+    } finally {
+      close();
+    }
+  });
+
+reqCommand
+  .command('show <requirements_id>')
+  .description('Show a requirement: its change sets, each set\'s commits, and the changed symbols with their relationships.')
+  .option('--root <dir>', 'Root directory holding .codegraph-req/ (default: cwd)')
+  .option('-j, --json', 'Output the full record as JSON')
+  .action(async (reqId: string, options: { root?: string; json?: boolean }) => {
+    const root = options.root ? path.resolve(options.root) : process.cwd();
+    if (!requirementDirExists(root)) {
+      error(`No requirement graph found under ${root} (expected ${REQUIREMENT_DIR}/)`);
+      process.exit(1);
+    }
+    const { openRequirementStore } = await import('../db/requirement-db');
+    const { store, close } = openRequirementStore(root);
+    try {
+      const detail = store.getRequirementByReqId(reqId);
+      if (!detail) { error(`Requirement "${reqId}" not found`); process.exit(1); }
+      if (options.json) {
+        console.log(JSON.stringify(detail, null, 2));
+        return;
+      }
+      renderRequirement(detail);
+    } finally {
+      close();
+    }
+  });
+
+function renderRequirement(detail: import('../db/requirement-store').RequirementDetail): void {
+  const r = detail.requirement;
+  console.log(chalk.bold(`\n${r.requirementsId ?? r.id}  ${r.title ?? '(untitled)'}`));
+  console.log(`Feature: ${r.featureName ?? '-'}  (${r.featurePath ?? '-'})`);
+
+  const nodeById = new Map(detail.changeNodes.map((n) => [n.id, n]));
+  const label = (n: typeof detail.changeNodes[number]) => `[${n.changeType ?? '?'}] ${n.qualifiedName ?? n.filePath ?? '?'}`;
+
+  for (const cs of detail.changeSets) {
+    console.log(chalk.bold(`\n● ${cs.service ?? cs.repo ?? '?'}`) + `  (${cs.branchName ?? '-'})`);
+    for (const c of cs.commits) {
+      console.log(`  ${chalk.dim(c.sha.slice(0, 7))} ${c.message}`);
+    }
+
+    const nodes = detail.changeNodes.filter((n) => n.changeSetId === cs.id);
+    const nodeIds = new Set(nodes.map((n) => n.id));
+    const edges = detail.changeEdges.filter((e) => nodeIds.has(e.sourceChangeNodeId) && nodeIds.has(e.targetChangeNodeId));
+    const linked = new Set<number>();
+
+    if (edges.length > 0) console.log('  changes:');
+    for (const e of edges) {
+      const s = nodeById.get(e.sourceChangeNodeId);
+      const t = nodeById.get(e.targetChangeNodeId);
+      if (!s || !t) continue;
+      linked.add(s.id); linked.add(t.id);
+      console.log(`    ${label(s)}  ─${e.relationType ?? 'related'}→  ${label(t)}`);
+    }
+
+    const isolated = nodes.filter((n) => !linked.has(n.id));
+    if (isolated.length > 0) {
+      console.log(edges.length > 0 ? '  (standalone):' : '  changes:');
+      for (const n of isolated) console.log(`    ${label(n)}`);
+    }
+  }
+}
+
+reqCommand
+  .command('add <requirements_id> [path]')
+  .description('Record a requirement: discover the services that changed on its branch, diff them, and store the change graph. Re-index each service on its requirement branch first for accurate edges.')
+  .requiredOption('--title <text>', 'Requirement title')
+  .requiredOption('--doc <file>', 'Path to the PRD file; its content is stored as the requirement text')
+  .option('--feature-name <name>', 'Feature/module name')
+  .option('--feature-path <path>', 'Feature location in the product')
+  .option('--api <list>', 'Comma-separated backend API list reached by this requirement')
+  .option('--root <dir>', 'Root directory whose child repos are the services (default: cwd)')
+  .option('--base-branch <list>', 'Comma-separated trunk candidates for base commit (default: main,master)', 'main,master')
+  .option('--services <list>', 'Explicit services: "name" (from discovery) or "name:branch" (supplement)')
+  .option('--dry-run', 'Print the services discovered for this requirement and exit without writing')
+  .action(async (reqId: string, pathArg: string | undefined, options: ReqAddOptions) => {
+    await runReqAdd(reqId, pathArg, options);
+  });
+
+reqCommand
+  .command('del <requirements_id>')
+  .description('Delete a requirement and all of its change sets, nodes and edges.')
+  .option('--root <dir>', 'Root directory holding .codegraph-req/ (default: cwd)')
+  .option('-y, --yes', 'Skip the confirmation prompt')
+  .action(async (reqId: string, options: { root?: string; yes?: boolean }) => {
+    await runReqDel(reqId, options);
+  });
+
+async function runReqDel(reqId: string, options: { root?: string; yes?: boolean }): Promise<void> {
+  const root = options.root ? path.resolve(options.root) : process.cwd();
+
+  if (!requirementDirExists(root)) {
+    error(`No requirement graph found under ${root} (expected ${REQUIREMENT_DIR}/)`);
+    process.exit(1);
+  }
+
+  const { openRequirementStore } = await import('../db/requirement-db');
+  const { store, close } = openRequirementStore(root);
+  try {
+    const detail = store.getRequirementByReqId(reqId);
+    if (!detail) {
+      error(`Requirement "${reqId}" not found`);
+      process.exit(1);
+    }
+
+    const r = detail.requirement;
+    info(`${r.requirementsId ?? r.id}  ${r.title ?? '(untitled)'}`);
+    info(`  change sets: ${detail.changeSets.length}, nodes: ${detail.changeNodes.length}, edges: ${detail.changeEdges.length}`);
+
+    if (!options.yes) {
+      if (!process.stdout.isTTY || !process.stdin.isTTY) {
+        error('Refusing to delete without confirmation; pass -y to delete non-interactively');
+        process.exit(1);
+      }
+      const readline = await import('readline');
+      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+      const answer = await new Promise<string>((resolve) => {
+        rl.question(chalk.yellow(`${getGlyphs().warn} Delete requirement "${reqId}" and all its records? (y/N) `), resolve);
+      });
+      rl.close();
+      if (answer.toLowerCase() !== 'y') { info('Cancelled'); return; }
+    }
+
+    store.deleteRequirement(r.id);
+    success(`Deleted requirement ${reqId}`);
+  } finally {
+    close();
+  }
+}
+
+reqCommand
+  .command('search')
+  .description('Find requirements most similar to a PRD by full-text relevance.')
+  .requiredOption('--doc <file>', 'PRD file to search with')
+  .option('--root <dir>', 'Root directory holding .codegraph-req/ (default: cwd)')
+  .option('--limit <n>', 'Max results', '3')
+  .option('-j, --json', 'Output full rows as JSON')
+  .action(async (options: { doc: string; root?: string; limit: string; json?: boolean }) => {
+    await runReqSearch(options);
+  });
+
+async function runReqSearch(options: { doc: string; root?: string; limit: string; json?: boolean }): Promise<void> {
+  const root = options.root ? path.resolve(options.root) : process.cwd();
+
+  if (!requirementDirExists(root)) {
+    error(`No requirement graph found under ${root} (expected ${REQUIREMENT_DIR}/)`);
+    process.exit(1);
+  }
+
+  let query: string;
+  try {
+    query = fs.readFileSync(path.resolve(options.doc), 'utf-8');
+  } catch {
+    error(`Cannot read PRD file: ${options.doc}`);
+    process.exit(1);
+  }
+
+  const { openRequirementStore } = await import('../db/requirement-db');
+  const { store, close } = openRequirementStore(root);
+  try {
+    const hits = store.searchRequirements(query, Number(options.limit));
+    if (options.json) {
+      console.log(JSON.stringify(hits, null, 2));
+      return;
+    }
+    if (hits.length === 0) {
+      info('No similar requirements found.');
+      return;
+    }
+    for (const r of hits) {
+      console.log(chalk.bold(`${r.requirementsId ?? r.id}`) + `  ${r.title ?? '(untitled)'}`);
+      console.log(`  Feature: ${r.featureName ?? '-'}  (${r.featurePath ?? '-'})`);
+      const text = (r.originalText ?? '').replace(/\s+/g, ' ').trim();
+      if (text) console.log(`  ${text.length > 200 ? text.slice(0, 200) + ' …' : text}`);
+    }
+  } finally {
+    close();
+  }
+}
+
+reqCommand
+  .command('history <qualified_name>')
+  .description('Show every change to a location (service + qualified name) across requirements, newest first.')
+  .requiredOption('--service <name>', 'Service the symbol belongs to')
+  .option('--root <dir>', 'Root directory holding .codegraph-req/ (default: cwd)')
+  .option('-j, --json', 'Output as JSON')
+  .action(async (qualifiedName: string, options: { service: string; root?: string; json?: boolean }) => {
+    const root = options.root ? path.resolve(options.root) : process.cwd();
+    if (!requirementDirExists(root)) {
+      error(`No requirement graph found under ${root} (expected ${REQUIREMENT_DIR}/)`);
+      process.exit(1);
+    }
+    const { openRequirementStore } = await import('../db/requirement-db');
+    const { store, close } = openRequirementStore(root);
+    try {
+      const history = store.getLocationHistory(options.service, qualifiedName);
+      if (options.json) {
+        console.log(JSON.stringify(history, null, 2));
+        return;
+      }
+      if (history.length === 0) {
+        info(`No history for ${options.service} :: ${qualifiedName}`);
+        let candidates = store.findLocations(qualifiedName, options.service);
+        if (candidates.length === 0) candidates = store.findLocations(qualifiedName);
+        if (candidates.length > 0) {
+          info('Did you mean:');
+          for (const c of candidates) console.log(`  --service ${c.service ?? '-'}  "${c.qualifiedName}"`);
+        }
+        return;
+      }
+      console.log(chalk.bold(`\n${options.service} :: ${qualifiedName}`) + `  (${history.length} changes)`);
+      for (const h of history) {
+        console.log(chalk.bold(`\n● ${h.requirementsId ?? '-'}  ${h.title ?? '(untitled)'}`) + `  [${h.changeType ?? '?'}]`);
+        for (const c of h.commits) console.log(`  ${chalk.dim(c.sha.slice(0, 7))} ${c.message}`);
+        const diff = (h.gitDiff ?? '').trim();
+        if (diff) console.log(diff.split('\n').map((l) => '  ' + l).join('\n'));
+      }
+    } finally {
+      close();
+    }
+  });
+
+const dictCommand = reqCommand.command('dict').description('Manage the custom segmentation dictionary');
+
+/** Open the requirement store under `root`, or exit if the graph is absent. */
+async function openReqStoreOrExit(rootOpt: string | undefined) {
+  const root = rootOpt ? path.resolve(rootOpt) : process.cwd();
+  if (!requirementDirExists(root)) {
+    error(`No requirement graph found under ${root} (expected ${REQUIREMENT_DIR}/)`);
+    process.exit(1);
+  }
+  const { openRequirementStore } = await import('../db/requirement-db');
+  return openRequirementStore(root);
+}
+
+dictCommand
+  .command('add <terms...>')
+  .description('Add terms to the dictionary and re-segment every requirement')
+  .option('--freq <n>', 'Word frequency for the added terms')
+  .option('--root <dir>', 'Root directory holding .codegraph-req/ (default: cwd)')
+  .action(async (terms: string[], options: { freq?: string; root?: string }) => {
+    const bad = terms.filter((t) => !t.trim() || /\s/.test(t));
+    if (bad.length > 0) { error(`Terms must be non-empty and contain no whitespace: ${bad.join(', ')}`); process.exit(1); }
+    const freq = options.freq !== undefined ? Number(options.freq) : null;
+    if (freq !== null && (!Number.isInteger(freq) || freq <= 0)) { error('--freq must be a positive integer'); process.exit(1); }
+
+    const { store, close } = await openReqStoreOrExit(options.root);
+    try {
+      store.addDictTerms(terms.map((term) => ({ term, freq })));
+      success(`Added ${terms.length} term(s); requirements re-segmented`);
+    } finally {
+      close();
+    }
+  });
+
+dictCommand
+  .command('remove <terms...>')
+  .alias('rm')
+  .description('Remove terms from the dictionary and re-segment every requirement')
+  .option('--root <dir>', 'Root directory holding .codegraph-req/ (default: cwd)')
+  .action(async (terms: string[], options: { root?: string }) => {
+    const { store, close } = await openReqStoreOrExit(options.root);
+    try {
+      const removed = store.removeDictTerms(terms);
+      const missing = terms.filter((t) => !removed.includes(t));
+      if (missing.length > 0) warn(`Not in the dictionary: ${missing.join(', ')}`);
+      if (removed.length > 0) success(`Removed ${removed.length} term(s); requirements re-segmented`);
+    } finally {
+      close();
+    }
+  });
+
+dictCommand
+  .command('list')
+  .description('List every dictionary term')
+  .option('--root <dir>', 'Root directory holding .codegraph-req/ (default: cwd)')
+  .action(async (options: { root?: string }) => {
+    const { store, close } = await openReqStoreOrExit(options.root);
+    try {
+      const terms = store.listDictTerms();
+      if (terms.length === 0) { info('Dictionary is empty.'); return; }
+      for (const t of terms) console.log(t.freq !== null ? `${t.term}\t${t.freq}` : t.term);
+    } finally {
+      close();
+    }
+  });
+
+reqCommand
+  .command('update <requirements_id>')
+  .description('Re-record a requirement from its branches. Keeps the stored title/text/feature/api unless overridden by a flag. Replaces the existing record atomically.')
+  .option('--root <dir>', 'Root directory whose child repos are the services (default: cwd)')
+  .option('--base-branch <list>', 'Comma-separated trunk candidates (default: main,master)', 'main,master')
+  .option('--services <list>', 'Explicit services: "name" (from discovery) or "name:branch" (supplement)')
+  .option('--title <text>', 'Override the stored title')
+  .option('--doc <file>', 'Override the stored requirement text from this PRD file')
+  .option('--feature-name <name>', 'Override the stored feature/module name')
+  .option('--feature-path <path>', 'Override the stored feature location')
+  .option('--api <list>', 'Override the stored backend API list (comma-separated)')
+  .action(async (reqId: string, options: ReqUpdateOptions) => {
+    await runReqUpdate(reqId, options);
+  });
+
+async function runReqUpdate(reqId: string, options: ReqUpdateOptions): Promise<void> {
+  const root = options.root ? path.resolve(options.root) : process.cwd();
+  const baseBranches = options.baseBranch.split(',').map((b) => b.trim()).filter(Boolean);
+
+  if (!requirementDirExists(root)) {
+    error(`No requirement graph found under ${root} (expected ${REQUIREMENT_DIR}/)`);
+    process.exit(1);
+  }
+
+  const { openRequirementStore } = await import('../db/requirement-db');
+  let oldId: number;
+  let requirement: import('../db/requirement-store').RequirementInput;
+  {
+    const { store, close } = openRequirementStore(root);
+    try {
+      const detail = store.getRequirementByReqId(reqId);
+      if (!detail) { error(`Requirement "${reqId}" not found`); process.exit(1); }
+      const r = detail.requirement;
+      oldId = r.id;
+      requirement = {
+        requirementsId: r.requirementsId ?? reqId,
+        title: r.title,
+        originalText: r.originalText,
+        featureName: r.featureName,
+        featurePath: r.featurePath,
+        entryPoint: r.entryPoint,
+      };
+    } finally {
+      close();
+    }
+  }
+
+  // Override stored fields with any flags passed; unset flags keep the old value.
+  if (options.title !== undefined) requirement.title = options.title;
+  if (options.featureName !== undefined) requirement.featureName = options.featureName;
+  if (options.featurePath !== undefined) requirement.featurePath = options.featurePath;
+  if (options.api !== undefined) {
+    requirement.entryPoint = JSON.stringify(options.api.split(',').map((a) => a.trim()).filter(Boolean));
+  }
+  if (options.doc !== undefined) {
+    try {
+      requirement.originalText = fs.readFileSync(path.resolve(options.doc), 'utf-8');
+    } catch {
+      error(`Cannot read PRD file: ${options.doc}`);
+      process.exit(1);
+    }
+  }
+
+  const { discoverRequirementChanges } = await import('../requirement/discovery');
+  const { services: discovered, warnings } = discoverRequirementChanges(root, reqId, baseBranches);
+  for (const w of warnings) warn(w);
+
+  if (discovered.length === 0 && !options.services) {
+    warn(`No services found with a branch matching "${reqId}" under ${root}`);
+    return;
+  }
+
+  const selected = await selectServices(discovered, reqId, root, baseBranches, options.services);
+  if (!selected) return;
+
+  await runReqWrite(reqId, root, requirement, selected, oldId);
+}
+
+async function runReqAdd(reqId: string, pathArg: string | undefined, options: ReqAddOptions): Promise<void> {
+  const root = options.root ? path.resolve(options.root) : path.resolve(pathArg || process.cwd());
+  const baseBranches = options.baseBranch.split(',').map((b) => b.trim()).filter(Boolean);
+
+  let originalText: string;
+  try {
+    originalText = fs.readFileSync(path.resolve(options.doc), 'utf-8');
+  } catch {
+    error(`Cannot read PRD file: ${options.doc}`);
+    process.exit(1);
+  }
+
+  const { discoverRequirementChanges } = await import('../requirement/discovery');
+  const { services: discovered, warnings } = discoverRequirementChanges(root, reqId, baseBranches);
+  for (const w of warnings) warn(w);
+
+  if (options.dryRun) {
+    console.log(JSON.stringify(discovered, null, 2));
+    return;
+  }
+
+  if (discovered.length === 0 && !options.services) {
+    warn(`No services found with a branch matching "${reqId}" under ${root}`);
+    return;
+  }
+
+  const selected = await selectServices(discovered, reqId, root, baseBranches, options.services);
+  if (!selected) return;
+
+  const requirement = {
+    requirementsId: reqId,
+    title: options.title,
+    originalText,
+    featureName: options.featureName ?? null,
+    featurePath: options.featurePath ?? null,
+    entryPoint: options.api
+      ? JSON.stringify(options.api.split(',').map((a) => a.trim()).filter(Boolean))
+      : null,
+  };
+  await runReqWrite(reqId, root, requirement, selected, null);
+}
+
+/** Pick the services to record from `discovered`: --services, a TTY multi-select, or all with commits. null if none/cancelled. */
+async function selectServices(
+  discovered: import('../requirement/discovery').DiscoveredService[],
+  reqId: string,
+  root: string,
+  baseBranches: string[],
+  servicesOpt: string | undefined,
+): Promise<import('../requirement/discovery').DiscoveredService[] | null> {
+  const { resolveServicesSpec } = await import('../requirement/discovery');
+  let selected: typeof discovered;
+  if (servicesOpt) {
+    const resolved = resolveServicesSpec(servicesOpt, discovered, root, baseBranches);
+    if ('error' in resolved) { error(resolved.error); process.exit(1); }
+    selected = resolved.services;
+  } else if (process.stdout.isTTY && process.stdin.isTTY) {
+    const clack = await importESM('@clack/prompts');
+    const picked = await clack.multiselect({
+      message: `Select services changed by ${reqId}:`,
+      options: discovered.map((s) => ({
+        value: s.service,
+        label: `${s.service} (${s.branch}) — ${s.commits.length} commits, ${s.mode}`,
+      })),
+      initialValues: discovered.filter((s) => s.commits.length > 0 && s.mode !== 'fallback').map((s) => s.service),
+      required: true,
+    });
+    if (clack.isCancel(picked)) { info('Cancelled'); return null; }
+    selected = discovered.filter((s) => (picked as string[]).includes(s.service));
+  } else {
+    selected = discovered.filter((s) => s.commits.length > 0);
+  }
+
+  if (selected.length === 0) { warn('No services selected'); return null; }
+  return selected;
+}
+
+/** Freshness-check, build and write a requirement. When `replaceId` is set, the old requirement is deleted in the same transaction. */
+async function runReqWrite(
+  reqId: string,
+  root: string,
+  requirement: import('../db/requirement-store').RequirementInput,
+  selected: import('../requirement/discovery').DiscoveredService[],
+  replaceId: number | null,
+): Promise<void> {
+  const { checkIndexFreshness } = await import('../requirement/edges');
+  for (const s of selected) {
+    const f = checkIndexFreshness(s.repo, s.finalCommit);
+    if (!f.ok) { error(`Index not fresh: ${f.reason}`); process.exit(1); }
+  }
+
+  const { openRequirementStore } = await import('../db/requirement-db');
+  const { store, close } = openRequirementStore(root);
+  try {
+    if (replaceId === null && store.getRequirementByReqId(reqId)) {
+      error(`Requirement "${reqId}" already exists; delete it first to re-record`);
+      return;
+    }
+
+    const { loadAllGrammars } = await import('../extraction');
+    await loadAllGrammars();
+
+    const { buildRequirementBundle } = await import('../requirement/add');
+    const { bundle, builds } = buildRequirementBundle(requirement, selected);
+    const newId = store.runInTransaction(() => {
+      if (replaceId !== null) store.deleteRequirement(replaceId);
+      return store.saveRequirementBundle(bundle);
+    });
+
+    success(`${replaceId !== null ? 'Updated' : 'Recorded'} requirement ${reqId} (id ${newId})`);
+    for (const b of builds) {
+      info(`  ${b.service}: ${b.nodeCount} nodes, ${b.edgeCount} edges`);
+    }
+  } finally {
+    close();
+  }
+}
+
 // Parse and run
 program.parse();
 
 } // end main()
+
+interface ReqAddOptions {
+  title: string;
+  doc: string;
+  featureName?: string;
+  featurePath?: string;
+  api?: string;
+  root?: string;
+  baseBranch: string;
+  services?: string;
+  dryRun?: boolean;
+}
+
+interface ReqUpdateOptions {
+  root?: string;
+  baseBranch: string;
+  services?: string;
+  title?: string;
+  doc?: string;
+  featureName?: string;
+  featurePath?: string;
+  api?: string;
+}

@@ -75,6 +75,18 @@ calls; a grep/read exploration is dozens.
 - Index lags file writes by ~1 second.
 - Cross-file resolution is best-effort name matching; ambiguous calls may return multiple candidates.
 - No live correctness validation — that's still the TypeScript compiler / test suite / linter's job. Codegraph supplements those with structural context they don't have.
+
+## Requirement memory
+
+Past requirements and the code each one changed are recorded and searchable:
+
+- **Starting a new requirement** → \`search_requirements\` with the new requirement's text; it returns the most similar past requirements to reuse.
+- **Want what a past requirement changed** → \`get_requirement_changes\` with its id: the services, commits and changed symbols with their relationships.
+- **About to edit a symbol** → \`get_location_history\` with its service and qualified name: every past change to that location, newest first.
+- **A requirement is finished** → \`save_requirement\` with its id, title, text, feature name, feature path and APIs. It finds the services whose branch name carries that id and records what each changed. Call it with \`dry_run: true\` first and check the services and commit counts it reports; each service must be re-indexed on its requirement branch, or its edges are refused as stale.
+- **More work landed on a recorded requirement, or its description was wrong** → \`update_requirement\`, same arguments; it re-reads the branches and replaces the record atomically.
+- **A record is wrong and should go** → \`del_requirement\`. It removes the requirement with every change set, symbol and diff under it, and cannot be undone — read the record first and be sure.
+- **A product term keeps being split apart in search** → \`add_dict_terms\` with that term: it joins the search dictionary and every stored requirement is re-segmented, so older records match it too. Add domain and product vocabulary only. \`list_dict_terms\` and \`remove_dict_terms\` manage the dictionary.
 `;
 
 /**

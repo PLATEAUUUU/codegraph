@@ -16,14 +16,14 @@ describe('CODEGRAPH_MCP_TOOLS allowlist', () => {
   });
 
   const listed = () => new ToolHandler(null).getTools().map(t => t.name).sort();
+  const DEFAULT_SURFACE = ['codegraph_explore', 'get_location_history', 'get_requirement_changes', 'search_requirements'];
 
-  it('exposes ONLY codegraph_explore by default when unset', () => {
+  it('exposes codegraph_explore and the requirement read tools by default when unset', () => {
     delete process.env[ENV];
-    // The default set (see DEFAULT_MCP_TOOLS) is pared to explore alone — the one
-    // tool that earns its place (verbatim source grouped by file).
-    // node/search/callers/callees/impact/files/status stay defined and executable
-    // but unlisted; CODEGRAPH_MCP_TOOLS re-enables them.
-    expect(listed()).toEqual(['codegraph_explore']);
+    // The default set (see DEFAULT_MCP_TOOLS): explore plus the requirement-graph
+    // read tools. node/search/callers/callees/impact/files/status stay defined and
+    // executable but unlisted; CODEGRAPH_MCP_TOOLS re-enables them.
+    expect(listed()).toEqual(DEFAULT_SURFACE);
   });
 
   it('re-enables an unlisted tool via the allowlist (impact)', () => {
@@ -43,7 +43,7 @@ describe('CODEGRAPH_MCP_TOOLS allowlist', () => {
 
   it('treats an empty/whitespace value as unset (default surface)', () => {
     process.env[ENV] = '   ';
-    expect(listed()).toEqual(['codegraph_explore']);
+    expect(listed()).toEqual(DEFAULT_SURFACE);
   });
 
   it('rejects a disabled tool on execute (defense in depth)', async () => {
