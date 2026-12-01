@@ -14,7 +14,8 @@ On top of everything CodeGraph does, this fork stores — in its own
 - the call relationships among the changed symbols, read from the code index
 
 Available as CLI subcommands (`codegraph req …`) and as MCP tools for agents.
-The command name stays `codegraph`, as upstream.
+The CLI is available as both `codegraph` and `codegraph-req`, and
+`codegraph install` sets agents up to launch `codegraph-req`.
 
 Everything below is upstream's README and describes the code-intelligence
 features this fork builds on.
